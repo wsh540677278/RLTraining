@@ -1,0 +1,128 @@
+# PyTorchJob (kubeflow/training-operator) — 2 nodes × 8 GPUs each = 16 GPU world.
+# Install training-operator first:
+#   kubectl apply -k "github.com/kubeflow/training-operator/manifests/overlays/standalone?ref=v1.7.0"
+apiVersion: kubeflow.org/v1
+kind: PyTorchJob
+metadata:
+  name: rl-trainer
+  namespace: rl-training
+spec:
+  pytorchReplicaSpecs:
+    Master:
+      replicas: 1
+      restartPolicy: OnFailure
+      template:
+        spec:
+          containers:
+            - name: trainer
+              image: your-registry/rl-training:latest   # replace
+              command:
+                - torchrun
+                - --nproc_per_node=8
+                - --nnodes=2
+                - --node_rank=$(RANK)
+                - --master_addr=$(MASTER_ADDR)
+                - --master_port=23456
+                - train.py
+              envFrom:
+                - configMapRef:
+                    name: rl-config
+              env:
+                - name: HF_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: rl-secrets
+                      key: HF_TOKEN
+              resources:
+                limits:
+                  nvidia.com/gpu: "8"
+                  memory: "480Gi"
+                  cpu: "96"
+                requests:
+                  nvidia.com/gpu: "8"
+                  memory: "480Gi"
+                  cpu: "96"
+              volumeMounts:
+                - name: checkpoints
+                  mountPath: /checkpoints
+                - name: hf-cache
+                  mountPath: /root/.cache/huggingface
+              # Shared memory for PyTorch IPC / NCCL
+              - name: dshm
+                mountPath: /dev/shm
+          volumes:
+            - name: checkpoints
+              persistentVolumeClaim:
+                claimName: rl-checkpoints
+            - name: hf-cache
+              persistentVolumeClaim:
+                claimName: hf-model-cache
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Gi
+          # Schedule on GPU nodes
+          nodeSelector:
+            cloud.google.com/gke-accelerator: nvidia-h100-80gb   # replace for your cloud
+          tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+    Worker:
+      replicas: 1    # Master(1) + Worker(1) = 2 nodes total
+      restartPolicy: OnFailure
+      template:
+        spec:
+          containers:
+            - name: trainer
+              image: your-registry/rl-training:latest
+              command:
+                - torchrun
+                - --nproc_per_node=8
+                - --nnodes=2
+                - --node_rank=$(RANK)
+                - --master_addr=$(MASTER_ADDR)
+                - --master_port=23456
+                - train.py
+              envFrom:
+                - configMapRef:
+                    name: rl-config
+              env:
+                - name: HF_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: rl-secrets
+                      key: HF_TOKEN
+              resources:
+                limits:
+                  nvidia.com/gpu: "8"
+                  memory: "480Gi"
+                  cpu: "96"
+                requests:
+                  nvidia.com/gpu: "8"
+                  memory: "480Gi"
+                  cpu: "96"
+              volumeMounts:
+                - name: checkpoints
+                  mountPath: /checkpoints
+                - name: hf-cache
+                  mountPath: /root/.cache/huggingface
+                - name: dshm
+                  mountPath: /dev/shm
+          volumes:
+            - name: checkpoints
+              persistentVolumeClaim:
+                claimName: rl-checkpoints
+            - name: hf-cache
+              persistentVolumeClaim:
+                claimName: hf-model-cache
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Gi
+          nodeSelector:
+            cloud.google.com/gke-accelerator: nvidia-h100-80gb
+          tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule

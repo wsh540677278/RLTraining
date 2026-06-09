@@ -1,0 +1,80 @@
+# Optional: run the vLLM rollout engine as a separate Deployment + ClusterIP service.
+# Use this when you want rollout and trainer on separate GPU pools (async RL).
+# If running HybridEngine (same GPUs), skip this file.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rollout-engine
+  namespace: rl-training
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rollout-engine
+  template:
+    metadata:
+      labels:
+        app: rollout-engine
+    spec:
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:latest
+          args:
+            - --model
+            - $(MODEL_NAME)
+            - --tensor-parallel-size
+            - $(TP_SIZE)
+            - --dtype
+            - bfloat16
+            - --port
+            - "8000"
+          envFrom:
+            - configMapRef:
+                name: rl-config
+          env:
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: rl-secrets
+                  key: HF_TOKEN
+          resources:
+            limits:
+              nvidia.com/gpu: "4"
+              memory: "240Gi"
+              cpu: "32"
+            requests:
+              nvidia.com/gpu: "4"
+          ports:
+            - containerPort: 8000
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /root/.cache/huggingface
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: hf-cache
+          persistentVolumeClaim:
+            claimName: hf-model-cache
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Gi
+      nodeSelector:
+        cloud.google.com/gke-accelerator: nvidia-h100-80gb
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rollout-engine
+  namespace: rl-training
+spec:
+  selector:
+    app: rollout-engine
+  ports:
+    - port: 8000
+      targetPort: 8000
+  type: ClusterIP

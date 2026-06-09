@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rl-config
+  namespace: rl-training
+data:
+  MODEL_NAME: "meta-llama/Llama-3-8B-Instruct"
+  ALGO: "grpo"
+  NUM_STEPS: "1000"
+  GROUP_SIZE: "8"
+  BATCH_SIZE: "16"
+  MAX_NEW_TOKENS: "512"
+  LR: "1e-6"
+  KL_COEF: "0.01"
+  CLIP_EPS: "0.2"
+  SYNC_EVERY: "1"
+  SAVE_EVERY: "100"
+  TP_SIZE: "4"
+  REWARD_MODE: "verifiable"
+  CHECKPOINT_DIR: "/checkpoints/rl"
+  NCCL_DEBUG: "WARN"
+  NCCL_IB_DISABLE: "0"          # set to 1 if InfiniBand not available
+  NCCL_SOCKET_IFNAME: "eth0"

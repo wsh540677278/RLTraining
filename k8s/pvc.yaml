@@ -1,0 +1,27 @@
+# Shared PVC for model weights and checkpoints.
+# Replace storageClassName with your cluster's GPU-node-local or NFS class.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rl-checkpoints
+  namespace: rl-training
+spec:
+  accessModes:
+    - ReadWriteMany          # multiple trainer pods need read+write
+  storageClassName: efs-sc   # replace: e.g. nfs-client, longhorn, azurefile
+  resources:
+    requests:
+      storage: 500Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hf-model-cache
+  namespace: rl-training
+spec:
+  accessModes:
+    - ReadOnlyMany
+  storageClassName: efs-sc
+  resources:
+    requests:
+      storage: 100Gi
