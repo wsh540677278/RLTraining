@@ -7,8 +7,16 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp import MixedPrecision, ShardingStrategy
 from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
-from transformers.models.llama.modeling_llama import LlamaDecoderLayer
 import functools
+
+
+def _find_decoder_layer_cls(model: nn.Module) -> type:
+    """Locate the repeated transformer block class (e.g. LlamaDecoderLayer,
+    Qwen2DecoderLayer) so FSDP wraps the right unit regardless of arch."""
+    for module in model.modules():
+        if type(module).__name__.endswith("DecoderLayer"):
+            return type(module)
+    raise ValueError("Could not locate a *DecoderLayer class to wrap with FSDP")
 
 
 class ActorModel(nn.Module):
@@ -43,7 +51,8 @@ class CriticModel(nn.Module):
             model_name, torch_dtype=torch.bfloat16, use_cache=False
         )
         hidden_size = self.backbone.config.hidden_size
-        self.value_head = nn.Linear(hidden_size, 1, bias=False)
+        # Match the backbone dtype so FSDP can flatten params into one bucket.
+        self.value_head = nn.Linear(hidden_size, 1, bias=False, dtype=torch.bfloat16)
         nn.init.zeros_(self.value_head.weight)
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
@@ -57,7 +66,7 @@ class CriticModel(nn.Module):
         return values
 
 
-def _fsdp_wrap(model: nn.Module, decoder_layer_cls) -> FSDP:
+def _fsdp_wrap(model: nn.Module) -> FSDP:
     mp_policy = MixedPrecision(
         param_dtype=torch.bfloat16,
         reduce_dtype=torch.float32,
@@ -65,7 +74,7 @@ def _fsdp_wrap(model: nn.Module, decoder_layer_cls) -> FSDP:
     )
     auto_wrap = functools.partial(
         transformer_auto_wrap_policy,
-        transformer_layer_cls={decoder_layer_cls},
+        transformer_layer_cls={_find_decoder_layer_cls(model)},
     )
     return FSDP(
         model,
@@ -84,8 +93,8 @@ def init_models(model_name: str, device: torch.device):
     Reference + Reward are frozen and kept on single GPU.
     """
     # Trainable models — FSDP sharded
-    actor  = _fsdp_wrap(ActorModel(model_name),  LlamaDecoderLayer)
-    critic = _fsdp_wrap(CriticModel(model_name), LlamaDecoderLayer)
+    actor  = _fsdp_wrap(ActorModel(model_name))
+    critic = _fsdp_wrap(CriticModel(model_name))
 
     # Frozen reference model — same arch as actor, no grad
     ref_model = AutoModelForCausalLM.from_pretrained(
@@ -106,5 +115,11 @@ def init_models(model_name: str, device: torch.device):
     tokenizer = AutoTokenizer.from_pretrained(model_name, padding_side="left")
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+
+    # The sequence-classification head needs pad_token_id to find the last
+    # real token when pooling over a padded batch; many base models leave it
+    # unset, which crashes on batch size > 1.
+    if reward_model.config.pad_token_id is None:
+        reward_model.config.pad_token_id = tokenizer.pad_token_id
 
     return actor, critic, ref_model, reward_model, tokenizer

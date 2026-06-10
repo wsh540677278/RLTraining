@@ -11,6 +11,22 @@ from experience import Experience
 from rollout import RolloutEngine
 
 
+def _response_log_probs(actor, ids, mask, prompt_len, resp_len):
+    """Per-token log-probs for the response slice.
+
+    Must call the actor through FSDP.forward (``actor(...)``) rather than the
+    custom ``actor.log_probs`` method: a custom method bypasses FSDP's
+    pre/post-forward hooks, so the root FSDP never runs lazy-init and the
+    nested units flag themselves as ``_is_root``. That corrupts FSDP's tree and
+    crashes the later state_dict() in sync_weights_to_rollout.
+    """
+    logits = actor(ids, mask).logits                       # (1, S, V)
+    log_p  = torch.log_softmax(logits[:, :-1].float(), dim=-1)
+    labels = ids[:, 1:]
+    full   = log_p.gather(-1, labels.unsqueeze(-1)).squeeze(-1)   # (1, S-1)
+    return full[0, prompt_len - 1:prompt_len - 1 + resp_len]
+
+
 # ── PPO ───────────────────────────────────────────────────────────────────────
 
 def ppo_train_step(
@@ -36,8 +52,7 @@ def ppo_train_step(
         mask        = torch.ones_like(ids)
 
         # ── Actor forward ──────────────────────────────────────────────────
-        new_log_probs_full = actor.log_probs(ids, mask)          # (1, S-1)
-        new_log_probs      = new_log_probs_full[0, prompt_len-1:prompt_len-1+resp_len]
+        new_log_probs = _response_log_probs(actor, ids, mask, prompt_len, resp_len)
 
         old_log_probs = exp.actor_log_probs.cuda()
         advantages    = exp.advantages.cuda()
@@ -96,8 +111,7 @@ def grpo_train_step(
         resp_len   = exp.response_ids.shape[0]
         mask       = torch.ones_like(ids)
 
-        new_log_probs_full = actor.log_probs(ids, mask)
-        new_log_probs      = new_log_probs_full[0, prompt_len-1:prompt_len-1+resp_len]
+        new_log_probs = _response_log_probs(actor, ids, mask, prompt_len, resp_len)
 
         old_log_probs = exp.actor_log_probs.cuda()
         ref_log_probs = exp.ref_log_probs.cuda()
