@@ -30,6 +30,19 @@ def compute_gae(
     Generalised Advantage Estimation.
     rewards is a sparse list: only the final step has the terminal reward;
     all intermediate rewards are 0 (standard for token-level RL).
+
+    Question - show me some example of how does GAE calculate?
+    Answer - GAE blends multi-step rewards with the critic's value baseline.
+      Walk backward over the response; for each token t:
+        delta_t = r_t + gamma*V(t+1) - V(t)         # one-step TD error
+        gae_t   = delta_t + gamma*lam*gae_{t+1}      # discounted sum of future deltas
+      Example: gamma=1.0, lam=0.95, T=3, terminal reward 1.0 (reward_tensor=[0,0,1]),
+      critic values=[0.2, 0.5, 0.8]:
+        t=2: delta = 1.0 + 1.0*0   - 0.8 = 0.20 ; gae = 0.20            -> adv[2]=0.20
+        t=1: delta = 0.0 + 1.0*0.8 - 0.5 = 0.30 ; gae = 0.30+0.95*0.20  -> adv[1]=0.49
+        t=0: delta = 0.0 + 1.0*0.5 - 0.2 = 0.30 ; gae = 0.30+0.95*0.49  -> adv[0]=0.766
+      Intuition: lam->1 trusts the summed real rewards (low bias, high variance);
+      lam->0 trusts the critic's one-step estimate (high bias, low variance).
     """
     T = values.shape[0]
     advantages = torch.zeros(T, dtype=torch.float32)
@@ -56,7 +69,7 @@ def compute_grpo_advantages(rewards: List[float]) -> torch.Tensor:
 
 
 # ── Replay buffer ─────────────────────────────────────────────────────────────
-
+# Sample training data for trainer
 class ExperienceBuffer:
     def __init__(self, maxlen: int = 4096):
         self.buffer: List[Experience] = []
