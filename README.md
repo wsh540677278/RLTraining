@@ -1,6 +1,9 @@
 # RLTraining — Kubernetes Deployment Guide
 
+This is a plyground repository to learn how to run RL post-training for LLM.
+
 ## Choose a Running Env
+
 ```
   ┌─────────────┬────────────┬────────────────────┬──────────────────┬─────────────────┐
   │  Platform   │ On-demand  │   Spot/Community   │    K8s Native    │  Multi-node IB  │
@@ -18,7 +21,16 @@
   │ Modal       │ ~$3.95     │ Per-second billing │ No (serverless)  │ No              │
   └─────────────┴────────────┴────────────────────┴──────────────────┴─────────────────┘
 ```
+
 We can choose RunPod to start as it is cheap and support k8s customization (compared with GKE using managed k8s).
+
+How to ssh into the Pod?
+
+1. go to [https://console.runpod.io/pods](https://console.runpod.io/pods) and find the ip and port from here - SSH over exposed TCP. The example is like `ssh root@216.81.245.7 -p 43956 -i ~/.ssh/id_ed25519`
+2. When you spin up a new pod next time, update the IP and port in ~/.ssh/config: `code ~/.ssh/config`, update the IP and port
+3. run `ssh runpod` to start;
+4. Or you can spin up from cursor by a. Cmd+Shift+P → type "Remote-SSH: Connect to Host"
+  b. Select runpod (Cursor reads your ~/.ssh/config automatically)
 
 ## Architecture Overview
 
@@ -67,7 +79,70 @@ RLTraining/
 
 ---
 
-## Step 1 — Prerequisites
+## Prerequisites
+
+### Dependency
+
+- pip install vllm transformers accelerate sentencepiece protobuf
+- source /workspace/RLTraining/.env
+
+### Install Claude Code for Debugging
+
+curl -fsSL [https://deb.nodesource.com/setup_22.x](https://deb.nodesource.com/setup_22.x) | bash -
+apt-get install -y nodejs
+
+npm install -g @anthropic-ai/claude-code
+
+claude --version
+
+export ANTHROPIC_API_KEY=sk-ant-...
+claude
+
+### Basic Tests
+
+- nvidia-smi
+- python -c "from vllm import LLM; print('vLLM OK')"
+
+### Start the training with raw train.py
+
+Run single-GPU training (tp_size=1 disables tensor parallelism in vLLM)
+
+```
+  torchrun --standalone \
+    --nproc_per_node=1 \
+    train.py \
+    --model Qwen/Qwen2.5-0.5B-Instruct \
+    --algo grpo \
+    --tp_size 1 \
+    --batch_size 4 \
+    --group_size 2 \
+    --num_steps 5
+
+  Expected output:
+  2026-06-09 ... INFO [rank 0] Initialising models …
+  2026-06-09 ... INFO step    1  policy_loss=0.1234  kl=0.0012  reward_mean=0.4200
+```
+
+- Switch from Llama 8B to Qwen 0.5B - The script also loads four copies of the model (actor, critic, ref, reward) via init_models, plus a full vLLM engine of the same model — on a single 80GB A100. With a real 8B model that's ~5×8B in memory and will OOM.
+- tp_size=1 disables tensor parallelism in vLLM
+- batch_size — prompts per step
+- group_size - generate G responses for the same prompt, rank them by reward, use the relative ranking as the advantage signal.
+- One step = one full cycle of rollout → reward → train
+
+## Knowledge
+
+## Improvements
+
+1. The control flow is just sequential Python. While vLLM generates, the training models sit idle in memory (and vice versa). That sync_weights_to_rollout step is the closest thing to a "switch": after each optimizer update, fresh actor weights get copied into the already-loaded vLLM engine (via the collective_rpc("load_weights", ...) call you saw in rollout.py).
+  **Improvement**: The more memory-efficient single-GPU pattern that production RL frameworks use is **sleep/wake_up**: vLLM offloads its weights+KV cache to CPU (orfrees them) during the training phase, then reloads before the next rollout — genuinely time-sharing the GPU. This codebase does not do that; it just keeps everything resident. For your 0.5 B smoke test that's fine, but if you scaled this exact code to an 8 B model on one GPU, the co-resident approach would OOM, and you'd need that sleep/wake offloading (or vLLM's enable_sleep_mode) to make it fit.
+2. train.py/load_prompts() use hardcoded fake data to post-training LLM, improve it with the real match/code data.
+3. Reward function - _verifiable_score seems not generalized. **Improvement**: check and replace into what reward function DeepSeek R1 use for math and coding questions.
+
+
+
+## How to deploy to a k8s cluster not runPod (You can stop reading from here if you run it on runPod)
+
+The k8s folder is mostly usable as a template, but not deployable in runPod as-is.
 
 ### Install kubeflow training-operator (provides `PyTorchJob` CRD)
 
@@ -229,23 +304,25 @@ ls /checkpoints/rl/
 
 All hyperparameters are controlled via `k8s/configmap.yaml`. Key fields:
 
-| Key | Default | Description |
-|-----|---------|-------------|
-| `MODEL_NAME` | `meta-llama/Llama-3-8B-Instruct` | HuggingFace model ID |
-| `ALGO` | `grpo` | `grpo` or `ppo` |
-| `NUM_STEPS` | `1000` | Total training steps |
-| `GROUP_SIZE` | `8` | G samples per prompt (GRPO group size) |
-| `BATCH_SIZE` | `16` | Prompts per step |
-| `MAX_NEW_TOKENS` | `512` | Max tokens generated per response |
-| `LR` | `1e-6` | AdamW learning rate |
-| `KL_COEF` | `0.01` | KL penalty coefficient vs reference model |
-| `CLIP_EPS` | `0.2` | PPO clip ratio ε |
-| `SYNC_EVERY` | `1` | Sync actor weights to rollout every N steps |
-| `SAVE_EVERY` | `100` | Save checkpoint every N steps |
-| `TP_SIZE` | `4` | vLLM tensor-parallel size |
-| `REWARD_MODE` | `verifiable` | `verifiable`, `neural`, or `hybrid` |
-| `CHECKPOINT_DIR` | `/checkpoints/rl` | PVC-mounted checkpoint path |
-| `NCCL_IB_DISABLE` | `0` | Set `1` if InfiniBand is not available |
+
+| Key               | Default                          | Description                                 |
+| ----------------- | -------------------------------- | ------------------------------------------- |
+| `MODEL_NAME`      | `meta-llama/Llama-3-8B-Instruct` | HuggingFace model ID                        |
+| `ALGO`            | `grpo`                           | `grpo` or `ppo`                             |
+| `NUM_STEPS`       | `1000`                           | Total training steps                        |
+| `GROUP_SIZE`      | `8`                              | G samples per prompt (GRPO group size)      |
+| `BATCH_SIZE`      | `16`                             | Prompts per step                            |
+| `MAX_NEW_TOKENS`  | `512`                            | Max tokens generated per response           |
+| `LR`              | `1e-6`                           | AdamW learning rate                         |
+| `KL_COEF`         | `0.01`                           | KL penalty coefficient vs reference model   |
+| `CLIP_EPS`        | `0.2`                            | PPO clip ratio ε                            |
+| `SYNC_EVERY`      | `1`                              | Sync actor weights to rollout every N steps |
+| `SAVE_EVERY`      | `100`                            | Save checkpoint every N steps               |
+| `TP_SIZE`         | `4`                              | vLLM tensor-parallel size                   |
+| `REWARD_MODE`     | `verifiable`                     | `verifiable`, `neural`, or `hybrid`         |
+| `CHECKPOINT_DIR`  | `/checkpoints/rl`                | PVC-mounted checkpoint path                 |
+| `NCCL_IB_DISABLE` | `0`                              | Set `1` if InfiniBand is not available      |
+
 
 To update a value without redeploying the job:
 
@@ -260,34 +337,39 @@ kubectl apply  -f k8s/trainer-job.yaml
 
 ## Cluster Adaptation
 
-| Scenario | Change |
-|----------|--------|
-| **No InfiniBand** | `NCCL_IB_DISABLE: "1"` in configmap |
-| **AWS EKS + EFS** | `storageClassName: efs-sc` in pvc.yaml (default) |
-| **GKE + Filestore** | `storageClassName: standard-rwx` in pvc.yaml |
-| **Azure AKS + Azure Files** | `storageClassName: azurefile-csi` in pvc.yaml |
-| **Single node (dev)** | `nnodes=1`, remove `Worker` block from trainer-job.yaml |
-| **GRPO → PPO** | `ALGO: ppo` in configmap; critic uses additional GPU memory |
-| **Async rollout** | Keep rollout-service.yaml; point train.py to `http://rollout-engine:8000` |
-| **Larger model (70B+)** | Increase `TP_SIZE` to 8; add more Worker replicas; set ZeRO stage 3 |
+
+| Scenario                    | Change                                                                    |
+| --------------------------- | ------------------------------------------------------------------------- |
+| **No InfiniBand**           | `NCCL_IB_DISABLE: "1"` in configmap                                       |
+| **AWS EKS + EFS**           | `storageClassName: efs-sc` in pvc.yaml (default)                          |
+| **GKE + Filestore**         | `storageClassName: standard-rwx` in pvc.yaml                              |
+| **Azure AKS + Azure Files** | `storageClassName: azurefile-csi` in pvc.yaml                             |
+| **Single node (dev)**       | `nnodes=1`, remove `Worker` block from trainer-job.yaml                   |
+| **GRPO → PPO**              | `ALGO: ppo` in configmap; critic uses additional GPU memory               |
+| **Async rollout**           | Keep rollout-service.yaml; point train.py to `http://rollout-engine:8000` |
+| **Larger model (70B+)**     | Increase `TP_SIZE` to 8; add more Worker replicas; set ZeRO stage 3       |
+
 
 ---
 
 ## Algorithm Comparison
 
-| | GRPO | PPO |
-|---|---|---|
-| **Critic model** | None | Required (same size as actor) |
-| **Advantage** | Group-relative: `(r - mean) / std` over G samples | GAE using critic value estimates |
-| **GPU memory** | Lower (no critic) | ~2× actor memory |
-| **Best for** | Verifiable rewards (math, code) | Dense reward signals |
-| **Stability** | High (no value function bias) | Requires careful critic warm-up |
+
+|                  | GRPO                                              | PPO                              |
+| ---------------- | ------------------------------------------------- | -------------------------------- |
+| **Critic model** | None                                              | Required (same size as actor)    |
+| **Advantage**    | Group-relative: `(r - mean) / std` over G samples | GAE using critic value estimates |
+| **GPU memory**   | Lower (no critic)                                 | ~2× actor memory                 |
+| **Best for**     | Verifiable rewards (math, code)                   | Dense reward signals             |
+| **Stability**    | High (no value function bias)                     | Requires careful critic warm-up  |
+
 
 ---
 
 ## Troubleshooting
 
 ### NCCL timeout / hang at init
+
 ```bash
 # Check pods can reach each other
 kubectl exec -n rl-training <master-pod> -- ping <worker-pod-ip>
@@ -298,11 +380,13 @@ kubectl exec -n rl-training <pod> -- ip addr show
 ```
 
 ### OOM on trainer pod
+
 - Reduce `BATCH_SIZE` or `MAX_NEW_TOKENS` in configmap
 - Enable activation checkpointing: add `--gradient_checkpointing` to train.py args
 - Switch from PPO to GRPO (eliminates critic GPU memory)
 
 ### vLLM rollout engine not starting
+
 ```bash
 kubectl logs -n rl-training deployment/rollout-engine
 # Common cause: TP_SIZE > available GPUs on the rollout pod
@@ -310,6 +394,7 @@ kubectl logs -n rl-training deployment/rollout-engine
 ```
 
 ### Checkpoint not found on resume
+
 ```bash
 # Verify PVC is bound
 kubectl get pvc -n rl-training
@@ -317,3 +402,4 @@ kubectl get pvc -n rl-training
 # Check files are written
 kubectl exec -n rl-training <trainer-pod> -- ls /checkpoints/rl/
 ```
+

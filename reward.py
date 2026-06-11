@@ -51,7 +51,16 @@ class RewardServer:
         enc   = self.tokenizer(
             texts, return_tensors="pt", padding=True, truncation=True, max_length=2048
         ).to(self.device)
+        # Question - what does .logits.squeeze(-1) do? What does logits look like?
+        # Answer - the sequence-classification model returns logits of shape
+        #   (B, num_labels). With num_labels=1 that's (B, 1); squeeze(-1) drops
+        #   the trailing size-1 dim -> (B,), one scalar reward per sequence.
+        #   e.g. tensor([[0.7],[-1.2]]) -> tensor([0.7, -1.2]).
         logits = self.reward_model(**enc).logits.squeeze(-1)  # (B,)
+        # Question - why doe we need a List[float] instead of just a float?
+        # Answer - score() is batched: it scores B (prompt, response) pairs at
+        #   once, so it returns B floats (one per pair). .tolist() turns the
+        #   (B,) tensor into a Python list. A single float would cover only one pair.
         return logits.float().tolist()
 
     # ── Public API ────────────────────────────────────────────────────────────
